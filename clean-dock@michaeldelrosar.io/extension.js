@@ -43,6 +43,11 @@ export default class CleanDockExtension extends Extension {
             () => this._rebuildDocks()
         );
 
+        this._multiMonitorChangedId = this._settings.connect(
+            'changed::multi-monitor',
+            () => this._rebuildDocks()
+        );
+
         if (Main.layoutManager._startingUp) {
             this._startupCompleteId = Main.layoutManager.connect(
                 'startup-complete',
@@ -54,14 +59,9 @@ export default class CleanDockExtension extends Extension {
                     this._rebuildDocks();
                 }
             );
+        } else {
+            this._rebuildDocks();
         }
-
-        this._multiMonitorChangedId = this._settings.connect(
-            'changed::multi-monitor',
-            () => this._rebuildDocks()
-        );
-
-        this._rebuildDocks();
     }
 
     _rebuildDocks() {

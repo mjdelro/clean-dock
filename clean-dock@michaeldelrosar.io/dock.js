@@ -22,17 +22,20 @@ export class MonitorDock {
         this._monitor = Main.layoutManager.monitors[monitorIndex];
         this._notifications = notificationsMonitor;
         this._settings = settings;
+        this._cfg = this._readSettings();
 
         this._destroyed = false;
         this._initialized = false;
         this._hovered = false;
         this._menuOpen = false;
         this._hidden = false;
+        this._unredirectDisabled = false;
         this._styleKey = '';
         this._hideTimeoutId = 0;
         this._rebuildId = 0;
         this._stateUpdateId = 0;
         this._menuDestroyId = 0;
+        this._pendingDestroyMenu = null;
         this._activeMenu = null;
         this._activeMenuOpenId = 0;
         this._dockRect = null;
@@ -60,15 +63,18 @@ export class MonitorDock {
         });
 
         this._root = new St.Bin({
-            reactive: false,
+            reactive: true,
+            track_hover: true,
+            visible: false,
             x_align: Clutter.ActorAlign.CENTER,
-            y_align: Clutter.ActorAlign.END,
+            y_align: Clutter.ActorAlign.START,
         });
 
         this._pill = new St.BoxLayout({
             style_class: 'clean-dock-pill transparent',
             reactive: true,
             track_hover: true,
+            visible: false,
             orientation: Clutter.Orientation.HORIZONTAL,
         });
 
@@ -98,6 +104,7 @@ export class MonitorDock {
 
         this._menuManager = null;
 
+        this._rootHoverId = this._root.connect('notify::hover', () => this._syncHoverState());
         this._pillHoverId = this._pill.connect('notify::hover', () => this._syncHoverState());
 
         this._appSystem = Shell.AppSystem.get_default();
@@ -111,20 +118,20 @@ export class MonitorDock {
             [this._windowTracker, this._windowTracker.connect('notify::focus-app', () => this._scheduleStateUpdate())],
             [this._favorites, this._favorites.connect('changed', () => this._scheduleRebuild())],
             [global.display, global.display.connect('window-created', (_d, win) => {
-                if (!this._settings.get_boolean('isolate-monitors') || win.get_monitor() === this._monitorIndex)
+                if (!this._cfg.isolateMonitors || win.get_monitor() === this._monitorIndex)
                     this._scheduleRebuild();
             })],
             [global.display, global.display.connect('notify::focus-window', () => this._scheduleStateUpdate())],
             [global.display, global.display.connect('window-entered-monitor', (_d, monIdx) => {
-                if (!this._settings.get_boolean('isolate-monitors') || monIdx === this._monitorIndex)
+                if (!this._cfg.isolateMonitors || monIdx === this._monitorIndex)
                     this._scheduleRebuild();
             })],
             [global.display, global.display.connect('window-left-monitor', (_d, monIdx) => {
-                if (!this._settings.get_boolean('isolate-monitors') || monIdx === this._monitorIndex)
+                if (!this._cfg.isolateMonitors || monIdx === this._monitorIndex)
                     this._scheduleRebuild();
             })],
             [global.workspace_manager, global.workspace_manager.connect('active-workspace-changed', () => {
-                if (this._settings.get_boolean('isolate-workspaces'))
+                if (this._cfg.isolateWorkspaces)
                     this._scheduleRebuild();
                 else
                     this._scheduleStateUpdate();
@@ -132,22 +139,57 @@ export class MonitorDock {
             [Main.overview, Main.overview.connect('showing', () => this._updateVisibility())],
             [Main.overview, Main.overview.connect('hiding', () => this._updateVisibility())],
             [Main.overview, Main.overview.connect('hidden', () => this._updateVisibility())],
-            [this._settings, this._settings.connect('changed::icon-size', () => this._scheduleRebuild())],
-            [this._settings, this._settings.connect('changed::isolate-monitors', () => this._scheduleRebuild())],
-            [this._settings, this._settings.connect('changed::isolate-workspaces', () => this._scheduleRebuild())],
+            [this._settings, this._settings.connect('changed::icon-size', () => {
+                this._cfg.iconSize = this._settings.get_int('icon-size');
+                this._scheduleRebuild();
+            })],
+            [this._settings, this._settings.connect('changed::isolate-monitors', () => {
+                this._cfg.isolateMonitors = this._settings.get_boolean('isolate-monitors');
+                this._scheduleRebuild();
+            })],
+            [this._settings, this._settings.connect('changed::isolate-workspaces', () => {
+                this._cfg.isolateWorkspaces = this._settings.get_boolean('isolate-workspaces');
+                this._scheduleRebuild();
+            })],
             [this._settings, this._settings.connect('changed::bottom-margin', () => {
+                this._cfg.bottomMargin = this._settings.get_int('bottom-margin');
                 this._positionRoot();
                 this._intellihide?.recheck(false);
                 this._updateVisibility();
             })],
-            [this._settings, this._settings.connect('changed::intellihide', () => this._updateVisibility())],
-            [this._settings, this._settings.connect('changed::dynamic-transparency', () => this._updateVisibility())],
-            [this._settings, this._settings.connect('changed::transparent-opacity', () => this._updateVisibility())],
-            [this._settings, this._settings.connect('changed::solid-opacity', () => this._updateVisibility())],
-            [this._settings, this._settings.connect('changed::show-running-dots', () => this._scheduleStateUpdate())],
+            [this._settings, this._settings.connect('changed::intellihide', () => {
+                this._cfg.intellihide = this._settings.get_boolean('intellihide');
+                this._updateVisibility();
+            })],
+            [this._settings, this._settings.connect('changed::dynamic-transparency', () => {
+                this._cfg.dynamicTransparency = this._settings.get_boolean('dynamic-transparency');
+                this._updateVisibility();
+            })],
+            [this._settings, this._settings.connect('changed::transparent-opacity', () => {
+                this._cfg.transparentOpacity = this._settings.get_int('transparent-opacity');
+                this._updateVisibility();
+            })],
+            [this._settings, this._settings.connect('changed::solid-opacity', () => {
+                this._cfg.solidOpacity = this._settings.get_int('solid-opacity');
+                this._updateVisibility();
+            })],
+            [this._settings, this._settings.connect('changed::show-running-dots', () => {
+                this._cfg.showRunningDots = this._settings.get_boolean('show-running-dots');
+                this._scheduleStateUpdate();
+            })],
             [this._settings, this._settings.connect('changed::show-tooltips', () => {
-                if (!this._settings.get_boolean('show-tooltips'))
+                this._cfg.showTooltips = this._settings.get_boolean('show-tooltips');
+                if (!this._cfg.showTooltips)
                     this._hideTooltip();
+            })],
+            [this._settings, this._settings.connect('changed::hide-delay-ms', () => {
+                this._cfg.hideDelayMs = this._settings.get_int('hide-delay-ms');
+            })],
+            [this._settings, this._settings.connect('changed::scroll-switch-windows', () => {
+                this._cfg.scrollSwitchWindows = this._settings.get_boolean('scroll-switch-windows');
+            })],
+            [this._settings, this._settings.connect('changed::click-action', () => {
+                this._cfg.clickAction = this._settings.get_string('click-action');
             })],
         ];
 
@@ -163,9 +205,29 @@ export class MonitorDock {
         this._initialized = true;
     }
 
+    _readSettings() {
+        return {
+            iconSize: this._settings.get_int('icon-size'),
+            bottomMargin: this._settings.get_int('bottom-margin'),
+            hideDelayMs: this._settings.get_int('hide-delay-ms'),
+            transparentOpacity: this._settings.get_int('transparent-opacity'),
+            solidOpacity: this._settings.get_int('solid-opacity'),
+            isolateMonitors: this._settings.get_boolean('isolate-monitors'),
+            isolateWorkspaces: this._settings.get_boolean('isolate-workspaces'),
+            intellihide: this._settings.get_boolean('intellihide'),
+            dynamicTransparency: this._settings.get_boolean('dynamic-transparency'),
+            showRunningDots: this._settings.get_boolean('show-running-dots'),
+            showTooltips: this._settings.get_boolean('show-tooltips'),
+            scrollSwitchWindows: this._settings.get_boolean('scroll-switch-windows'),
+            clickAction: this._settings.get_string('click-action'),
+        };
+    }
+
     _getMonitorWindowsMRU(app) {
-        const isolateMonitors = this._settings.get_boolean('isolate-monitors');
-        const isolateWorkspaces = this._settings.get_boolean('isolate-workspaces');
+        if (app.get_n_windows() === 0)
+            return [];
+
+        const {isolateMonitors, isolateWorkspaces} = this._cfg;
         const activeWs = isolateWorkspaces
             ? global.workspace_manager.get_active_workspace()
             : null;
@@ -183,9 +245,10 @@ export class MonitorDock {
 
     // Sort by stable_sequence instead of MRU so cycling reaches 3+ windows instead of ping-ponging.
     _getMonitorWindowsStable(app) {
-        return this._getMonitorWindowsMRU(app).sort(
-            (a, b) => a.get_stable_sequence() - b.get_stable_sequence()
-        );
+        const wins = this._getMonitorWindowsMRU(app);
+        if (wins.length <= 1)
+            return wins;
+        return wins.sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence());
     }
 
     _getDockRect() {
@@ -198,8 +261,8 @@ export class MonitorDock {
         if (this._destroyed || !this._root?.get_stage() || !this._pill)
             return;
 
-        const bottomMargin = this._settings.get_int('bottom-margin');
-        const maxIconSize = this._settings.get_int('icon-size');
+        const bottomMargin = this._cfg.bottomMargin;
+        const maxIconSize = this._cfg.iconSize;
         const [, natW] = this._pill.get_preferred_width(-1);
         const [, natH] = this._pill.get_preferred_height(-1);
 
@@ -208,7 +271,7 @@ export class MonitorDock {
         const x = this._monitor.x + Math.floor((this._monitor.width - w) / 2);
         const y = this._monitor.y + this._monitor.height - h - bottomMargin;
         this._root.set_position(x, y);
-        this._root.set_size(w, h);
+        this._root.set_size(w, h + bottomMargin);
 
         const rectW = Math.max(w, 120);
         const rectH = Math.max(h, maxIconSize + 14) + bottomMargin;
@@ -228,11 +291,12 @@ export class MonitorDock {
             );
             this._trigger.set_position(trigX, this._monitor.y + this._monitor.height - TRIGGER_HEIGHT);
             this._trigger.set_size(trigW, TRIGGER_HEIGHT);
+            this._triggerRect = {x: trigX, width: trigW};
         }
     }
 
     _computeIconSize(itemCount) {
-        const maxIconSize = this._settings.get_int('icon-size');
+        const maxIconSize = this._cfg.iconSize;
         if (itemCount <= 0)
             return maxIconSize;
         const maxWidth = Math.floor(this._monitor.width * 0.90) - 24;
@@ -357,10 +421,14 @@ export class MonitorDock {
             desiredChildren.push(item.btn);
         }
 
-        for (let i = 0; i < desiredChildren.length; i++)
-            this._iconsBox.set_child_at_index(desiredChildren[i], i);
+        const currentChildren = this._iconsBox.get_children();
+        for (let i = 0; i < desiredChildren.length; i++) {
+            if (currentChildren[i] !== desiredChildren[i])
+                this._iconsBox.set_child_at_index(desiredChildren[i], i);
+        }
 
         this._pill.visible = totalItems > 0;
+        this._root.visible = totalItems > 0;
 
         this._updateItemStates();
         this._positionRoot();
@@ -373,7 +441,7 @@ export class MonitorDock {
             return;
 
         const focusWin = global.display.get_focus_window();
-        const showDots = this._settings.get_boolean('show-running-dots');
+        const showDots = this._cfg.showRunningDots;
 
         for (const [appId, item] of this._items) {
             const stableWindows = this._getMonitorWindowsStable(item.app);
@@ -466,7 +534,7 @@ export class MonitorDock {
             reactive: true,
             can_focus: true,
             track_hover: true,
-            button_mask: St.ButtonMask.ONE | St.ButtonMask.TWO,
+            button_mask: St.ButtonMask.PRIMARY | St.ButtonMask.MIDDLE,
         });
 
         const col = new St.BoxLayout({
@@ -513,10 +581,6 @@ export class MonitorDock {
 
         btn.set_child(col);
 
-        const showDots = this._settings.get_boolean('show-running-dots');
-        const dotCount = showDots ? Math.min(stableWindows.length, 4) : 0;
-        const focusedDot = isFocused && dotCount > 0 ? Math.min(focusIdx, dotCount - 1) : -1;
-
         const item = {
             app,
             btn,
@@ -528,7 +592,6 @@ export class MonitorDock {
             focusedDot: -2,
             notifCount: -1,
         };
-        this._updateItemDots(item, dotCount, focusedDot);
         this._updateItemBadge(item, this._notifications.getCount(app.get_id()));
 
         btn.connect('clicked', (_actor, clickedButton) => {
@@ -569,7 +632,7 @@ export class MonitorDock {
     }
 
     _onItemScroll(app, event) {
-        if (!this._settings.get_boolean('scroll-switch-windows'))
+        if (!this._cfg.scrollSwitchWindows)
             return Clutter.EVENT_PROPAGATE;
 
         let delta = 0;
@@ -633,7 +696,7 @@ export class MonitorDock {
             return;
         }
 
-        const clickAction = this._settings.get_string('click-action');
+        const clickAction = this._cfg.clickAction;
         if (clickAction === 'activate') {
             Main.activateWindow(focusWin);
             return;
@@ -718,12 +781,25 @@ export class MonitorDock {
             if (this._activeMenu === menu)
                 this._activeMenu = null;
 
-            if (this._menuDestroyId)
+            if (this._menuDestroyId) {
                 GLib.Source.remove(this._menuDestroyId);
+                this._menuDestroyId = 0;
+            }
+            if (this._pendingDestroyMenu) {
+                const prev = this._pendingDestroyMenu;
+                this._pendingDestroyMenu = null;
+                this._menuManager?.removeMenu(prev);
+                prev.destroy();
+            }
+            this._pendingDestroyMenu = menu;
             this._menuDestroyId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                 this._menuDestroyId = 0;
-                this._menuManager?.removeMenu(menu);
-                menu.destroy();
+                const m = this._pendingDestroyMenu;
+                this._pendingDestroyMenu = null;
+                if (m) {
+                    this._menuManager?.removeMenu(m);
+                    m.destroy();
+                }
                 return GLib.SOURCE_REMOVE;
             });
 
@@ -740,6 +816,12 @@ export class MonitorDock {
         if (this._menuDestroyId) {
             GLib.Source.remove(this._menuDestroyId);
             this._menuDestroyId = 0;
+        }
+        if (this._pendingDestroyMenu) {
+            const pending = this._pendingDestroyMenu;
+            this._pendingDestroyMenu = null;
+            this._menuManager?.removeMenu(pending);
+            pending.destroy();
         }
         if (!this._activeMenu)
             return;
@@ -763,7 +845,7 @@ export class MonitorDock {
         if (
             this._destroyed ||
             !text ||
-            !this._settings.get_boolean('show-tooltips') ||
+            !this._cfg.showTooltips ||
             !anchor?.get_stage() ||
             !this._tooltip?.get_stage()
         ) {
@@ -794,10 +876,27 @@ export class MonitorDock {
         this._tooltip?.hide();
     }
 
+    _isPointerInDockZone() {
+        if (!this._dockRect || !this._monitor)
+            return false;
+        const [px, py] = global.get_pointer();
+        const r = this._dockRect;
+        const monBottom = this._monitor.y + this._monitor.height;
+        const zoneX = this._triggerRect ? Math.min(r.x, this._triggerRect.x) : r.x;
+        const zoneRight = this._triggerRect
+            ? Math.max(r.x + r.width, this._triggerRect.x + this._triggerRect.width)
+            : r.x + r.width;
+        return px >= zoneX && px <= zoneRight && py >= r.y && py <= monBottom;
+    }
+
     _syncHoverState() {
         if (this._destroyed)
             return;
-        const hovered = Boolean(this._pill?.hover || this._trigger?.hover);
+        const hovered = Boolean(
+            this._root?.hover ||
+            this._pill?.hover ||
+            this._trigger?.hover
+        );
         this._setHovered(hovered);
     }
 
@@ -815,15 +914,36 @@ export class MonitorDock {
             return;
         }
 
-        const delayMs = this._settings.get_int('hide-delay-ms');
+        const delayMs = this._cfg.hideDelayMs;
         this._hideTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
-            this._hideTimeoutId = 0;
-            if (this._destroyed || !this._pill)
+            if (this._destroyed || !this._pill) {
+                this._hideTimeoutId = 0;
                 return GLib.SOURCE_REMOVE;
-            this._hovered = Boolean(this._pill.hover || this._trigger?.hover);
+            }
+            if (this._root?.hover || this._pill.hover || this._trigger?.hover) {
+                this._hideTimeoutId = 0;
+                this._hovered = true;
+                this._updateVisibility();
+                return GLib.SOURCE_REMOVE;
+            }
+            if (!this._hidden && this._isPointerInDockZone())
+                return GLib.SOURCE_CONTINUE;
+
+            this._hideTimeoutId = 0;
+            this._hovered = false;
             this._updateVisibility();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _setUnredirectDisabled(disabled) {
+        if (disabled === this._unredirectDisabled)
+            return;
+        this._unredirectDisabled = disabled;
+        if (disabled)
+            global.compositor?.disable_unredirect?.();
+        else
+            global.compositor?.enable_unredirect?.();
     }
 
     _updateVisibility() {
@@ -831,11 +951,8 @@ export class MonitorDock {
             return;
 
         const inOverview = Main.overview.visible || Main.overview.visibleTarget;
-        const intellihideEnabled = this._settings.get_boolean('intellihide');
+        const intellihideEnabled = this._cfg.intellihide;
         const isOverlapping = intellihideEnabled && this._intellihide.overlaps;
-
-        if (this._trigger)
-            this._trigger.visible = isOverlapping && !inOverview && this._pill.visible;
 
         const shouldHide =
             !inOverview &&
@@ -843,11 +960,11 @@ export class MonitorDock {
             !this._menuOpen &&
             isOverlapping;
 
-        const dynTrans = this._settings.get_boolean('dynamic-transparency');
+        const dynTrans = this._cfg.dynamicTransparency;
         const solid = !dynTrans || inOverview || this._intellihide.overlaps || this._intellihide.hasMaximized;
         const opacityPct = solid
-            ? this._settings.get_int('solid-opacity')
-            : this._settings.get_int('transparent-opacity');
+            ? this._cfg.solidOpacity
+            : this._cfg.transparentOpacity;
         const nextStyleKey = `${solid ? 's' : 't'}:${opacityPct}`;
 
         if (nextStyleKey !== this._styleKey) {
@@ -863,8 +980,15 @@ export class MonitorDock {
             this._pill.set_style(`background-color: rgba(24, 24, 28, ${alpha});`);
         }
 
-        if (shouldHide === this._hidden)
+        // Pause Mutter direct scanout while the dock is revealed over an overlapping window
+        // (e.g. maximized window on a secondary unrotated monitor with no top bar).
+        this._setUnredirectDisabled(!shouldHide && isOverlapping && this._pill.visible);
+
+        if (shouldHide === this._hidden) {
+            if (this._trigger)
+                this._trigger.visible = isOverlapping && !inOverview && this._pill.visible && shouldHide;
             return;
+        }
 
         this._hidden = shouldHide;
         if (shouldHide)
@@ -872,6 +996,8 @@ export class MonitorDock {
 
         // Exclude auto-hidden dock from Clutter pointer picking while preserving layout sizing.
         Shell.util_set_hidden_from_pick(this._root, shouldHide);
+        if (this._trigger)
+            this._trigger.visible = isOverlapping && !inOverview && this._pill.visible && shouldHide;
 
         const height = this._dockRect?.height ?? this._root.height;
         const slideOffset = shouldHide ? (height + 16) : 0;
@@ -914,6 +1040,7 @@ export class MonitorDock {
         if (this._destroyed)
             return;
         this._destroyed = true;
+        this._setUnredirectDisabled(false);
 
         this._cancelPendingSources();
         if (!actorsAlreadyDisposing)
@@ -947,6 +1074,10 @@ export class MonitorDock {
         this._signals = [];
 
         if (!actorsAlreadyDisposing) {
+            if (this._rootHoverId && this._root) {
+                this._root.disconnect(this._rootHoverId);
+                this._rootHoverId = 0;
+            }
             if (this._pillHoverId && this._pill) {
                 this._pill.disconnect(this._pillHoverId);
                 this._pillHoverId = 0;
@@ -956,6 +1087,7 @@ export class MonitorDock {
                 this._triggerHoverId = 0;
             }
         } else {
+            this._rootHoverId = 0;
             this._pillHoverId = 0;
             this._triggerHoverId = 0;
         }

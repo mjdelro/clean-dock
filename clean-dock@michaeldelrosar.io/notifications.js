@@ -13,8 +13,8 @@ export class NotificationsMonitor {
         // sender bus name -> { appId, count, visible }
         this._unityEntries = new Map();
         this._unityCounts = new Map();
-        this._sourceSignals = new Map();
-        this._notifSignals = new Map();
+        this._trackedSources = new Set();
+        this._trackedNotifs = new Set();
         this._appIdCache = new Map();
         this._refreshIdleId = 0;
         this._destroyed = false;
@@ -39,8 +39,15 @@ export class NotificationsMonitor {
             this._emitChanged(null);
         });
 
-        this._trayAddedId = Main.messageTray.connect('source-added', () => this._scheduleRefreshTray());
-        this._trayRemovedId = Main.messageTray.connect('source-removed', () => this._scheduleRefreshTray());
+        this._trayAddedId = Main.messageTray.connect('source-added', (_tray, source) => {
+            if (!this._dnd)
+                this._trackSource(source);
+            this._scheduleRefreshTray();
+        });
+        this._trayRemovedId = Main.messageTray.connect('source-removed', (_tray, source) => {
+            this._untrackSource(source);
+            this._scheduleRefreshTray();
+        });
 
         // Unity LauncherEntry signals carry live unread counts from Discord, Slack, Steam, and Electron apps.
         this._unitySubId = Gio.DBus.session.signal_subscribe(
@@ -234,53 +241,112 @@ export class NotificationsMonitor {
             cb(appId);
     }
 
-    _clearSubSignals() {
-        for (const [obj, ids] of this._sourceSignals) {
-            for (const id of ids) {
-                try {
-                    obj.disconnect(id);
-                } catch {
-                    // Already disposed.
-                }
-            }
-        }
-        this._sourceSignals.clear();
+    _trackSource(source) {
+        if (!source || this._trackedSources.has(source))
+            return;
 
-        for (const [obj, ids] of this._notifSignals) {
-            for (const id of ids) {
-                try {
-                    obj.disconnect(id);
-                } catch {
-                    // Already disposed.
-                }
+        try {
+            source.connectObject(
+                'notification-added', (_src, notif) => {
+                    this._trackNotif(notif);
+                    this._scheduleRefreshTray();
+                },
+                'notification-removed', (_src, notif) => {
+                    this._untrackNotif(notif);
+                    this._scheduleRefreshTray();
+                },
+                this
+            );
+            this._trackedSources.add(source);
+        } catch {
+            // Source was already disposed.
+        }
+    }
+
+    _untrackSource(source) {
+        if (!source)
+            return;
+        if (this._trackedSources.delete(source)) {
+            try {
+                source.disconnectObject(this);
+            } catch {
+                // Already disposed.
             }
         }
-        this._notifSignals.clear();
+        for (const notif of source.notifications ?? [])
+            this._untrackNotif(notif);
+    }
+
+    _trackNotif(notif) {
+        if (!notif || this._trackedNotifs.has(notif))
+            return;
+
+        try {
+            notif.connectObject(
+                'notify::acknowledged', () => this._scheduleRefreshTray(),
+                this
+            );
+            this._trackedNotifs.add(notif);
+        } catch {
+            // Notification was already disposed.
+        }
+    }
+
+    _untrackNotif(notif) {
+        if (!notif)
+            return;
+        if (this._trackedNotifs.delete(notif)) {
+            try {
+                notif.disconnectObject(this);
+            } catch {
+                // Already disposed.
+            }
+        }
+    }
+
+    _clearSubSignals() {
+        for (const source of this._trackedSources) {
+            try {
+                source.disconnectObject(this);
+            } catch {
+                // Already disposed.
+            }
+        }
+        this._trackedSources.clear();
+
+        for (const notif of this._trackedNotifs) {
+            try {
+                notif.disconnectObject(this);
+            } catch {
+                // Already disposed.
+            }
+        }
+        this._trackedNotifs.clear();
     }
 
     _refreshTray(broadcastAll = false) {
         if (this._destroyed)
             return;
 
-        this._clearSubSignals();
         const prevCounts = this._trayCounts;
         const nextCounts = new Map();
 
-        if (!this._dnd) {
-            const sources = Main.messageTray?.getSources?.() ?? [];
-            for (const source of sources) {
+        if (this._dnd) {
+            this._clearSubSignals();
+        } else {
+            const liveSources = new Set(Main.messageTray?.getSources?.() ?? []);
+            const liveNotifs = new Set();
+
+            for (const source of [...this._trackedSources]) {
+                if (!liveSources.has(source))
+                    this._untrackSource(source);
+            }
+
+            for (const source of liveSources) {
                 if (!source)
                     continue;
 
-                // Avoid ::destroy on MessageTray GObjects; they finalize during GJS GC sweep on exit.
-                try {
-                    const addedId = source.connect('notification-added', () => this._scheduleRefreshTray());
-                    const removedId = source.connect('notification-removed', () => this._scheduleRefreshTray());
-                    this._sourceSignals.set(source, [addedId, removedId]);
-                } catch {
-                    // Source was already disposed before idle callback ran.
-                    continue;
-                }
+                this._trackSource(source);
 
                 const notifications = source.notifications ?? [];
                 for (const notif of notifications) {
@@ -291,17 +357,15 @@ export class NotificationsMonitor {
                     if (!appId)
                         continue;
 
-                    try {
-                        const ackId = notif.connect('notify::acknowledged', () => {
-                            this._scheduleRefreshTray();
-                        });
-                        this._notifSignals.set(notif, [ackId]);
-                    } catch {
-                        continue;
-                    }
-
+                    liveNotifs.add(notif);
+                    this._trackNotif(notif);
                     nextCounts.set(appId, (nextCounts.get(appId) ?? 0) + 1);
                 }
+            }
+
+            for (const notif of [...this._trackedNotifs]) {
+                if (!liveNotifs.has(notif))
+                    this._untrackNotif(notif);
             }
         }
 
