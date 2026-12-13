@@ -59,7 +59,7 @@ export class MonitorDock {
         this._triggerHoverId = this._trigger.connect('notify::hover', () => this._syncHoverState());
         Main.layoutManager.addChrome(this._trigger, {
             affectsStruts: false,
-            trackFullscreen: true,
+            trackFullscreen: false,
         });
 
         this._root = new St.Bin({
@@ -88,19 +88,18 @@ export class MonitorDock {
 
         Main.layoutManager.addChrome(this._root, {
             affectsStruts: false,
-            trackFullscreen: true,
+            trackFullscreen: false,
         });
 
         // Persistent stage-attached tooltip avoids per-hover StLabel allocation and stage warnings.
+        // Do NOT use addChrome(trackFullscreen: true): LayoutManager._updateVisibility() forces
+        // visible = true on chrome actors after fullscreen exit / unlock, stranding an empty box at (0,0).
         this._tooltip = new St.Label({
             style_class: 'clean-dock-tooltip',
             reactive: false,
             visible: false,
         });
-        Main.layoutManager.addChrome(this._tooltip, {
-            affectsStruts: false,
-            trackFullscreen: true,
-        });
+        Main.uiGroup.add_child(this._tooltip);
 
         this._menuManager = null;
 
@@ -951,14 +950,13 @@ export class MonitorDock {
             return;
 
         const inOverview = Main.overview.visible || Main.overview.visibleTarget;
+        const inFullscreen = Boolean(this._monitor?.inFullscreen);
         const intellihideEnabled = this._cfg.intellihide;
         const isOverlapping = intellihideEnabled && this._intellihide.overlaps;
 
         const shouldHide =
             !inOverview &&
-            !this._hovered &&
-            !this._menuOpen &&
-            isOverlapping;
+            (inFullscreen || (!this._hovered && !this._menuOpen && isOverlapping));
 
         const dynTrans = this._cfg.dynamicTransparency;
         const solid = !dynTrans || inOverview || this._intellihide.overlaps || this._intellihide.hasMaximized;
@@ -986,7 +984,7 @@ export class MonitorDock {
 
         if (shouldHide === this._hidden) {
             if (this._trigger)
-                this._trigger.visible = isOverlapping && !inOverview && this._pill.visible && shouldHide;
+                this._trigger.visible = isOverlapping && !inOverview && !inFullscreen && this._pill.visible && shouldHide;
             return;
         }
 
@@ -997,7 +995,7 @@ export class MonitorDock {
         // Exclude auto-hidden dock from Clutter pointer picking while preserving layout sizing.
         Shell.util_set_hidden_from_pick(this._root, shouldHide);
         if (this._trigger)
-            this._trigger.visible = isOverlapping && !inOverview && this._pill.visible && shouldHide;
+            this._trigger.visible = isOverlapping && !inOverview && !inFullscreen && this._pill.visible && shouldHide;
 
         const height = this._dockRect?.height ?? this._root.height;
         const slideOffset = shouldHide ? (height + 16) : 0;
@@ -1098,7 +1096,6 @@ export class MonitorDock {
 
         if (!actorsAlreadyDisposing) {
             if (this._tooltip) {
-                Main.layoutManager.removeChrome(this._tooltip);
                 this._tooltip.destroy();
             }
             if (this._trigger) {
